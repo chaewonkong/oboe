@@ -1,59 +1,137 @@
-use std::collections::BTreeSet;
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 
 use super::{Backend, BackendKind, Installed, Pkg};
 use crate::lock::LockedTool;
-use crate::runner::Runner;
+use crate::runner::{Cmd, Runner};
 
 pub struct Mise {
     bin: PathBuf,
+    registry: OnceCell<BTreeMap<String, String>>,
 }
 
 impl Mise {
-    pub fn locate() -> Result<PathBuf> {
-        todo!()
+    pub fn locate() -> Option<PathBuf> {
+        which::which("mise").ok().or_else(|| {
+            let p = dirs::home_dir()?.join(".local/bin/mise");
+            p.exists().then_some(p)
+        })
     }
 
     pub fn new(bin: PathBuf) -> Self {
-        todo!()
+        Self {
+            bin,
+            registry: OnceCell::new(),
+        }
     }
 
-    pub fn version(&self, r: &dyn Runner) -> Result<String> {
-        todo!()
+    fn cmd(&self) -> Cmd {
+        Cmd::new(&self.bin).env("MISE_YES", "1")
     }
 
-    /// `mise latest <tool>@<fuzzy>` + backend resolution
-    pub fn resolve(&self, r: &dyn Runner, tool: &str, fuzzy: &str) -> Result<LockedTool> {
-        todo!()
+    /// short name -> preferred backend, from `mise registry`
+    pub fn registry(&self, r: &dyn Runner) -> Result<&BTreeMap<String, String>> {
+        if let Some(m) = self.registry.get() {
+            return Ok(m);
+        }
+        let out = r.output(&self.cmd().arg("registry"))?;
+        let map = out
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.to_string(), it.next()?.to_string()))
+            })
+            .collect();
+        let _ = self.registry.set(map);
+        Ok(self.registry.get().expect("just set"))
     }
 
-    /// Tool names known to `mise registry`
-    pub fn registry(&self, r: &dyn Runner) -> Result<BTreeSet<String>> {
-        todo!()
+    pub fn in_registry(&self, r: &dyn Runner, name: &str) -> Result<bool> {
+        Ok(name.contains(':') || self.registry(r)?.contains_key(name))
     }
 
-    pub fn prune(&self, r: &dyn Runner) -> Result<()> {
-        todo!()
+    /// Full backend spec for a manifest key. Keys with a `:` are already specs.
+    pub fn backend_of(&self, r: &dyn Runner, name: &str) -> Result<String> {
+        if name.contains(':') {
+            return Ok(name.to_string());
+        }
+        self.registry(r)?
+            .get(name)
+            .cloned()
+            .with_context(|| format!("{name} not found in mise registry"))
+    }
+
+    pub fn latest(&self, r: &dyn Runner, name: &str, requested: &str) -> Result<String> {
+        let spec = match requested {
+            "latest" | "*" | "" => name.to_string(),
+            v => format!("{name}@{v}"),
+        };
+        let out = r.output(&self.cmd().arg("latest").arg(&spec))?;
+        let v = out.trim();
+        if v.is_empty() {
+            bail!("mise latest returned nothing for {spec}");
+        }
+        Ok(v.to_string())
+    }
+
+    pub fn resolve(&self, r: &dyn Runner, name: &str, requested: &str) -> Result<LockedTool> {
+        Ok(LockedTool {
+            requested: requested.to_string(),
+            backend: self.backend_of(r, name)?,
+            version: self.latest(r, name, requested)?,
+        })
     }
 }
 
 impl Backend for Mise {
-    fn kind(&self) -> BackendKind {
-        todo!()
-    }
-
+    /// Tools referenced by the global mise config.
     fn installed(&self, r: &dyn Runner) -> Result<Vec<Installed>> {
-        todo!()
+        let out = r.output(&self.cmd().args(["ls", "--json", "--global"]))?;
+        let parsed: json::Ls = serde_json::from_str(&out).context("parsing mise ls")?;
+        let mut list = Vec::new();
+        for (name, entries) in parsed {
+            let pick = entries
+                .iter()
+                .find(|t| t.installed && t.requested_version.is_some())
+                .or_else(|| entries.iter().find(|t| t.installed));
+            if let Some(t) = pick {
+                list.push(Installed {
+                    kind: BackendKind::Mise,
+                    name,
+                    version: t.version.clone(),
+                });
+            }
+        }
+        Ok(list)
     }
 
     fn install(&self, r: &dyn Runner, pkg: &Pkg) -> Result<()> {
-        todo!()
+        let Some(v) = &pkg.version else {
+            bail!("{}: mise tools need an exact version", pkg.name);
+        };
+        r.run(
+            &self
+                .cmd()
+                .args(["use", "-g", "--pin"])
+                .arg(format!("{}@{v}", pkg.name)),
+        )
+    }
+
+    fn upgrade(&self, r: &dyn Runner, pkg: &Pkg, from: &str) -> Result<()> {
+        self.install(r, pkg)?;
+        r.run(
+            &self
+                .cmd()
+                .arg("uninstall")
+                .arg(format!("{}@{from}", pkg.name)),
+        )
     }
 
     fn remove(&self, r: &dyn Runner, pkg: &Pkg) -> Result<()> {
-        todo!()
+        r.run(&self.cmd().args(["unuse", "-g"]).arg(&pkg.name))
     }
 }
 
@@ -68,15 +146,40 @@ pub mod json {
     #[derive(Debug, Deserialize)]
     pub struct Tool {
         pub version: String,
+        pub requested_version: Option<String>,
         pub installed: bool,
-        pub active: Option<bool>,
-        pub source: Option<Source>,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::fake::FakeRunner;
+
+    #[test]
+    fn parses_ls_preferring_requested() {
+        let r = FakeRunner::default().with(
+            "mise ls --json --global",
+            include_str!("../../tests/fixtures/mise_ls.json"),
+        );
+        let got = Mise::new("/x/mise".into()).installed(&r).unwrap();
+        let go = got.iter().find(|i| i.name == "go").unwrap();
+        assert_eq!(go.version, "1.27.0");
+        assert!(got.iter().any(|i| i.name == "cargo:sqlx-cli"));
     }
 
-    #[derive(Debug, Deserialize)]
-    pub struct Source {
-        #[serde(rename = "type")]
-        pub kind: String,
-        pub path: String,
+    #[test]
+    fn resolves_backend_and_version() {
+        let r = FakeRunner::default()
+            .with(
+                "mise registry",
+                "go  core:go\ngolangci-lint  aqua:golangci/golangci-lint asdf:x\n",
+            )
+            .with("mise latest golangci-lint@2", "2.16.0\n");
+        let m = Mise::new("/x/mise".into());
+        let l = m.resolve(&r, "golangci-lint", "2").unwrap();
+        assert_eq!(l.backend, "aqua:golangci/golangci-lint");
+        assert_eq!(l.version, "2.16.0");
+        assert_eq!(m.backend_of(&r, "ubi:a/b").unwrap(), "ubi:a/b");
     }
 }

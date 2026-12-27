@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_variables)]
-
 mod backend;
 mod cli;
 mod lock;
@@ -13,6 +11,6 @@ use anyhow::Result;
 use clap::Parser;
 
 fn main() -> Result<()> {
-    let cli = cli::Cli::parse();
-    cli.run()
+    runner::install_ctrlc_handler();
+    cli::Cli::parse().run()
 }

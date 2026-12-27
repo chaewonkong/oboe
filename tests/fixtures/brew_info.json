@@ -1,0 +1,32 @@
+{
+  "formulae": [
+    {
+      "name": "ca-certificates",
+      "full_name": "ca-certificates",
+      "installed": [
+        {
+          "version": "2026-08-13",
+          "installed_on_request": false
+        }
+      ]
+    },
+    {
+      "name": "ffmpeg",
+      "full_name": "ffmpeg",
+      "installed": [
+        {
+          "version": "9.0.1_1",
+          "installed_on_request": true
+        }
+      ]
+    }
+  ],
+  "casks": [
+    {
+      "token": "figma",
+      "full_token": "figma",
+      "installed": "126.7.10",
+      "version": "126.13.7"
+    }
+  ]
+}

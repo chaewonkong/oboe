@@ -1,0 +1,58 @@
+{
+  "go": [
+    {
+      "version": "1.24.13",
+      "installed": true,
+      "active": false
+    },
+    {
+      "version": "1.25.0",
+      "installed": true,
+      "active": false
+    },
+    {
+      "version": "1.25.4",
+      "installed": true,
+      "active": false
+    },
+    {
+      "version": "1.26.1",
+      "installed": true,
+      "active": false
+    },
+    {
+      "version": "1.27.0",
+      "requested_version": "1.27",
+      "installed": true,
+      "active": true,
+      "source": {
+        "type": "mise.toml",
+        "path": "/Users/leon/.config/mise/config.toml"
+      }
+    }
+  ],
+  "golangci-lint": [
+    {
+      "version": "1.64.8",
+      "installed": true,
+      "active": false
+    },
+    {
+      "version": "2.4.0",
+      "requested_version": "2",
+      "installed": true,
+      "active": true,
+      "source": {
+        "type": "mise.toml",
+        "path": "/Users/leon/.config/mise/config.toml"
+      }
+    }
+  ],
+  "cargo:sqlx-cli": [
+    {
+      "version": "0.8.6",
+      "installed": true,
+      "active": false
+    }
+  ]
+}
