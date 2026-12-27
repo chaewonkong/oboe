@@ -7,10 +7,16 @@ One `oboe.toml`, one command. Like an orchestra tuning to the oboe's A.
 ## Install
 
 ```sh
-cargo install --git https://github.com/chaewonkong/oboe
+curl -fsSL https://raw.githubusercontent.com/chaewonkong/oboe/main/install.sh | sh
 ```
 
-Prebuilt binaries and a Homebrew tap are coming.
+Installs to `~/.local/bin`. Set `OBOE_INSTALL_DIR` to change it, `OBOE_VERSION=v0.1.0` to pin a version.
+
+With cargo:
+
+```sh
+cargo install --git https://github.com/chaewonkong/oboe
+```
 
 ## Quick start
 
