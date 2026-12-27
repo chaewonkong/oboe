@@ -407,20 +407,6 @@ fn dump(ctx: &Context) -> Result<()> {
     let mut state = State::load(&ctx.paths.state)?;
     let mut added = 0;
 
-    if let Some(brew) = &ctx.brew {
-        for i in brew.installed(ctx.r())? {
-            let section = if i.kind == BackendKind::Cask {
-                Section::Cask
-            } else {
-                Section::Brew
-            };
-            if editor.find(&i.name).is_none() {
-                editor.set(section, &i.name, "*");
-                added += 1;
-            }
-            state.own(&Pkg::new(i.kind, &i.name));
-        }
-    }
     if let Some(mise) = &ctx.mise {
         for i in mise.installed(ctx.r())? {
             if editor.find(&i.name).is_none() {
@@ -433,6 +419,20 @@ fn dump(ctx: &Context) -> Result<()> {
                 version: i.version.clone(),
             });
             state.own(&Pkg::new(BackendKind::Mise, &i.name).with_version(&i.version));
+        }
+    }
+    if let Some(brew) = &ctx.brew {
+        for i in brew.installed(ctx.r())? {
+            let section = if i.kind == BackendKind::Cask {
+                Section::Cask
+            } else {
+                Section::Brew
+            };
+            if editor.find(&i.name).is_none() {
+                editor.set(section, &i.name, "*");
+                added += 1;
+            }
+            state.own(&Pkg::new(i.kind, &i.name));
         }
     }
 
