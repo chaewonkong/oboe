@@ -10,8 +10,12 @@ pub fn install_ctrlc_handler() {
     let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));
 }
 
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
 fn check_interrupted() -> Result<()> {
-    if INTERRUPTED.load(Ordering::SeqCst) {
+    if interrupted() {
         bail!("interrupted");
     }
     Ok(())
@@ -115,7 +119,8 @@ impl Runner for ProcessRunner {
 #[cfg(test)]
 pub mod fake {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
 
     use super::*;
 
@@ -123,11 +128,18 @@ pub mod fake {
     pub struct FakeRunner {
         pub outputs: HashMap<String, String>,
         pub calls: RefCell<Vec<String>>,
+        pub failing: HashSet<String>,
     }
 
     impl FakeRunner {
         pub fn with(mut self, cmd: &str, out: &str) -> Self {
             self.outputs.insert(cmd.to_string(), out.to_string());
+            self
+        }
+
+        /// Make `run` of this command fail.
+        pub fn failing(mut self, cmd: &str) -> Self {
+            self.failing.insert(cmd.to_string());
             self
         }
     }
@@ -143,8 +155,23 @@ pub mod fake {
         }
 
         fn run(&self, cmd: &Cmd) -> Result<()> {
-            self.calls.borrow_mut().push(cmd.display());
+            let key = cmd.display();
+            self.calls.borrow_mut().push(key.clone());
+            if self.failing.contains(&key) {
+                bail!("`{key}` failed with exit status: 1");
+            }
             Ok(())
+        }
+    }
+
+    /// Lets a test keep a handle to the runner it moved into a `Context`.
+    impl<R: Runner> Runner for Rc<R> {
+        fn output(&self, cmd: &Cmd) -> Result<String> {
+            (**self).output(cmd)
+        }
+
+        fn run(&self, cmd: &Cmd) -> Result<()> {
+            (**self).run(cmd)
         }
     }
 }
