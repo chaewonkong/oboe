@@ -214,4 +214,28 @@ brew = { vpn = "*" }
         assert!(out.contains(r#"go = "1.23" # pinned"#));
         assert!(out.contains("[cask]\nfigma = \"*\""));
     }
+
+    #[test]
+    fn editor_handles_at_in_names() {
+        let mut e = ManifestEditor {
+            path: "/dev/null".into(),
+            doc: SRC.parse().unwrap(),
+        };
+        e.set(Section::Brew, "postgresql@18", "*");
+        let out = e.doc.to_string();
+        assert!(out.contains(r#""postgresql@18" = "*""#));
+        assert_eq!(e.find("postgresql@18"), Some(Section::Brew));
+        assert_eq!(e.find("postgresql"), None);
+
+        let m: Manifest = toml_edit::de::from_str(&out).unwrap();
+        let sel = m.select(Platform::MacOS, &[]).unwrap();
+        assert!(sel.brew.contains("postgresql@18"));
+
+        let mut e = ManifestEditor {
+            path: "/dev/null".into(),
+            doc: out.parse().unwrap(),
+        };
+        assert!(e.remove(Section::Brew, "postgresql@18"));
+        assert_eq!(e.find("postgresql@18"), None);
+    }
 }

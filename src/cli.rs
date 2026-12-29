@@ -282,19 +282,33 @@ fn split_spec(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn add(ctx: &Context, spec: &str, brew: bool, cask: bool) -> Result<()> {
+/// Decide where `oboe add <spec>` goes. Brew/cask names may contain `@`
+/// (postgresql@18), so with an explicit flag, or when `name@version` doesn't
+/// name a mise tool, the whole spec is the package name.
+fn classify_add(
+    spec: &str,
+    brew: bool,
+    cask: bool,
+    in_registry: impl FnOnce(&str) -> Result<bool>,
+) -> Result<(Section, &str, Option<&str>)> {
+    if brew {
+        return Ok((Section::Brew, spec, None));
+    }
+    if cask {
+        return Ok((Section::Cask, spec, None));
+    }
     let (name, version) = split_spec(spec);
-    let mut editor = ManifestEditor::open(&ctx.paths.manifest)?;
-
-    let section = if brew {
-        Section::Brew
-    } else if cask {
-        Section::Cask
-    } else if version.is_some() || ctx.mise()?.in_registry(ctx.r(), name)? {
-        Section::Tools
+    if in_registry(name)? {
+        Ok((Section::Tools, name, version))
     } else {
-        Section::Brew
-    };
+        Ok((Section::Brew, spec, None))
+    }
+}
+
+fn add(ctx: &Context, spec: &str, brew: bool, cask: bool) -> Result<()> {
+    let (section, name, version) =
+        classify_add(spec, brew, cask, |n| ctx.mise()?.in_registry(ctx.r(), n))?;
+    let mut editor = ManifestEditor::open(&ctx.paths.manifest)?;
 
     if let Some(existing) = editor.find(name)
         && existing != section
@@ -321,9 +335,6 @@ fn add(ctx: &Context, spec: &str, brew: bool, cask: bool) -> Result<()> {
             lock.save(&ctx.paths.lock)?;
         }
         Section::Brew | Section::Cask => {
-            if version.is_some() {
-                eprintln!("warning: brew packages are always latest; ignoring version");
-            }
             editor.set(section, name, "*");
             editor.save()?;
             println!("added {name} to {section}");
@@ -535,7 +546,7 @@ fn append_missing(rc: &PathBuf, lines: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_spec;
+    use super::{Section, classify_add, split_spec};
 
     #[test]
     fn splits_spec() {
@@ -543,5 +554,40 @@ mod tests {
         assert_eq!(split_spec("ripgrep"), ("ripgrep", None));
         assert_eq!(split_spec("ubi:a/b@1.0"), ("ubi:a/b", Some("1.0")));
         assert_eq!(split_spec("@weird"), ("@weird", None));
+    }
+
+    #[test]
+    fn classify_add_keeps_at_in_brew_names() {
+        let never = |_: &str| -> anyhow::Result<bool> { panic!("registry not consulted") };
+        assert_eq!(
+            classify_add("postgresql@18", true, false, never).unwrap(),
+            (Section::Brew, "postgresql@18", None)
+        );
+        assert_eq!(
+            classify_add("temurin@21", false, true, never).unwrap(),
+            (Section::Cask, "temurin@21", None)
+        );
+
+        let registry = |n: &str| Ok(matches!(n, "go" | "python") || n.contains(':'));
+        assert_eq!(
+            classify_add("go@1.23", false, false, registry).unwrap(),
+            (Section::Tools, "go", Some("1.23"))
+        );
+        assert_eq!(
+            classify_add("ubi:a/b@1.0", false, false, registry).unwrap(),
+            (Section::Tools, "ubi:a/b", Some("1.0"))
+        );
+        assert_eq!(
+            classify_add("go", false, false, registry).unwrap(),
+            (Section::Tools, "go", None)
+        );
+        assert_eq!(
+            classify_add("openssl@3", false, false, registry).unwrap(),
+            (Section::Brew, "openssl@3", None)
+        );
+        assert_eq!(
+            classify_add("ripgrep", false, false, registry).unwrap(),
+            (Section::Brew, "ripgrep", None)
+        );
     }
 }
