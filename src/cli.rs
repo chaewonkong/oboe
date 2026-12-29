@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
+use owo_colors::OwoColorize;
 
 use crate::backend::brew::Brew;
 use crate::backend::mise::Mise;
@@ -13,7 +14,7 @@ use crate::lock::{Lock, LockedTool};
 use crate::manifest::{Manifest, ManifestEditor, Section};
 use crate::paths::{Paths, Platform};
 use crate::plan::{Action, Actual, Desired, Plan};
-use crate::runner::{Cmd, ProcessRunner, Runner};
+use crate::runner::{self, Cmd, ProcessRunner, Runner};
 use crate::state::State;
 
 #[derive(Parser)]
@@ -221,34 +222,76 @@ fn tune(ctx: &Context, apply: bool) -> Result<()> {
         return Ok(());
     }
 
-    let mut removed_formula = false;
-    for action in &plan.actions {
-        let pkg = action.pkg();
-        let backend = ctx.backend(pkg.kind)?;
-        match action {
-            Action::Install(_) => {
-                backend.install(ctx.r(), pkg)?;
-                ws.state.own(pkg);
-            }
-            Action::Upgrade { from, .. } => {
-                backend.upgrade(ctx.r(), pkg, from)?;
-                ws.state.own(pkg);
-            }
-            Action::Remove(_) => {
-                backend.remove(ctx.r(), pkg)?;
-                ws.state.disown(pkg.kind, &pkg.name);
-                removed_formula |= pkg.kind == BackendKind::Brew;
-            }
-        }
-        ws.state.save(&ctx.paths.state)?;
-    }
-    if removed_formula {
-        ctx.brew()?.autoremove(ctx.r())?;
-    }
+    let outcome = apply_actions(ctx, &plan.actions, &mut ws.state)?;
     ws.state.touch();
     ws.state.save(&ctx.paths.state)?;
-    println!("Done.");
-    Ok(())
+
+    let failed = outcome.failures.len();
+    println!("Done: {} succeeded, {failed} failed.", outcome.succeeded);
+    if failed == 0 {
+        return Ok(());
+    }
+    for f in &outcome.failures {
+        println!("  {} {}: {:#}", "x".red(), f.label, f.error);
+    }
+    bail!("{failed} of {} steps failed", outcome.succeeded + failed)
+}
+
+struct Outcome {
+    succeeded: usize,
+    failures: Vec<Failure>,
+}
+
+struct Failure {
+    label: String,
+    error: anyhow::Error,
+}
+
+/// Runs every action independently, owning or disowning only what succeeded. Stops early on Ctrl-C.
+fn apply_actions(ctx: &Context, actions: &[Action], state: &mut State) -> Result<Outcome> {
+    let mut outcome = Outcome {
+        succeeded: 0,
+        failures: Vec::new(),
+    };
+    let mut removed_formula = false;
+    for action in actions {
+        let pkg = action.pkg();
+        let result = ctx.backend(pkg.kind).and_then(|backend| match action {
+            Action::Install(_) => backend.install(ctx.r(), pkg),
+            Action::Upgrade { from, .. } => backend.upgrade(ctx.r(), pkg, from),
+            Action::Remove(_) => backend.remove(ctx.r(), pkg),
+        });
+        match result {
+            Ok(()) => {
+                if let Action::Remove(_) = action {
+                    state.disown(pkg.kind, &pkg.name);
+                    removed_formula |= pkg.kind == BackendKind::Brew;
+                } else {
+                    state.own(pkg);
+                }
+                state.save(&ctx.paths.state)?;
+                outcome.succeeded += 1;
+            }
+            Err(e) if runner::interrupted() => return Err(e),
+            Err(e) => {
+                eprintln!("{} {} ({}): {e:#}", "error:".red(), pkg.name, pkg.kind);
+                outcome.failures.push(Failure {
+                    label: format!("{} ({})", pkg.name, pkg.kind),
+                    error: e,
+                });
+            }
+        }
+    }
+    if removed_formula && let Err(e) = ctx.brew().and_then(|b| b.autoremove(ctx.r())) {
+        if runner::interrupted() {
+            return Err(e);
+        }
+        outcome.failures.push(Failure {
+            label: "brew autoremove".into(),
+            error: e,
+        });
+    }
+    Ok(outcome)
 }
 
 fn status(ctx: &Context) -> Result<()> {
@@ -546,7 +589,99 @@ fn append_missing(rc: &PathBuf, lines: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Section, classify_add, split_spec};
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::runner::fake::FakeRunner;
+
+    fn ctx(runner: Rc<FakeRunner>, dir: &std::path::Path) -> Context {
+        Context {
+            paths: Paths {
+                config_dir: dir.into(),
+                manifest: dir.join("oboe.toml"),
+                lock: dir.join("oboe.lock"),
+                state: dir.join("state.json"),
+            },
+            platform: Platform::current(),
+            runner: Box::new(runner),
+            brew: Some(Brew::new("/x/brew".into())),
+            mise: Some(Mise::new("/x/mise".into())),
+            yes: true,
+            profiles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn apply_continues_after_failure() {
+        let dir = env::temp_dir().join(format!("oboe-apply-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let runner = Rc::new(FakeRunner::default().failing("mise use -g --pin uv@0.14.0"));
+        let ctx = ctx(runner.clone(), &dir);
+        let mut state = State::default();
+        state.own(&Pkg::new(BackendKind::Brew, "yq"));
+        let actions = [
+            Action::Install(Pkg::new(BackendKind::Mise, "uv").with_version("0.14.0")),
+            Action::Install(Pkg::new(BackendKind::Brew, "jq")),
+            Action::Install(Pkg::new(BackendKind::Cask, "figma")),
+            Action::Remove(Pkg::new(BackendKind::Brew, "yq")),
+        ];
+
+        let outcome = apply_actions(&ctx, &actions, &mut state).unwrap();
+
+        assert_eq!(
+            *runner.calls.borrow(),
+            [
+                "mise use -g --pin uv@0.14.0",
+                "brew install jq",
+                "brew install --cask figma",
+                "brew uninstall yq",
+                "brew autoremove",
+            ]
+        );
+        assert_eq!(outcome.succeeded, 3);
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].label, "uv (mise)");
+
+        let keys: Vec<&str> = state.owned.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["brew:jq", "cask:figma"]);
+        let saved = State::load(&ctx.paths.state).unwrap();
+        assert_eq!(saved.owned.len(), 2);
+        assert!(!saved.is_owned(BackendKind::Mise, "uv"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tune_saves_successes_and_errors_on_failure() {
+        let dir = env::temp_dir().join(format!("oboe-tune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("oboe.toml"), "[brew]\nfd = \"*\"\njq = \"*\"\n").unwrap();
+        let empty = r#"{"formulae":[],"casks":[]}"#;
+        let runner = Rc::new(
+            FakeRunner::default()
+                .with("brew info --json=v2 --installed", empty)
+                .with("brew outdated --json=v2", empty)
+                .failing("brew install fd"),
+        );
+        let ctx = ctx(runner.clone(), &dir);
+
+        let err = tune(&ctx, true).unwrap_err();
+
+        assert_eq!(err.to_string(), "1 of 2 steps failed");
+        assert!(
+            runner
+                .calls
+                .borrow()
+                .contains(&"brew install jq".to_string())
+        );
+        let saved = State::load(&ctx.paths.state).unwrap();
+        assert!(saved.is_owned(BackendKind::Brew, "jq"));
+        assert!(!saved.is_owned(BackendKind::Brew, "fd"));
+        assert!(saved.last_tune.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn splits_spec() {
