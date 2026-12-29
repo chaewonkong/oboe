@@ -234,7 +234,7 @@ fn tune(ctx: &Context, apply: bool) -> Result<()> {
     for f in &outcome.failures {
         println!("  {} {}: {:#}", "x".red(), f.label, f.error);
     }
-    bail!("{failed} of {} steps failed", outcome.succeeded + failed)
+    bail!("{failed} of {} actions failed", plan.actions.len())
 }
 
 struct Outcome {
@@ -286,10 +286,7 @@ fn apply_actions(ctx: &Context, actions: &[Action], state: &mut State) -> Result
         if runner::interrupted() {
             return Err(e);
         }
-        outcome.failures.push(Failure {
-            label: "brew autoremove".into(),
-            error: e,
-        });
+        eprintln!("{} brew autoremove failed: {e:#}", "warning:".yellow());
     }
     Ok(outcome)
 }
@@ -652,6 +649,29 @@ mod tests {
     }
 
     #[test]
+    fn autoremove_failure_is_not_counted() {
+        let dir = env::temp_dir().join(format!("oboe-autoremove-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let runner = Rc::new(FakeRunner::default().failing("brew autoremove"));
+        let ctx = ctx(runner.clone(), &dir);
+        let mut state = State::default();
+        state.own(&Pkg::new(BackendKind::Brew, "yq"));
+
+        let actions = [Action::Remove(Pkg::new(BackendKind::Brew, "yq"))];
+        let outcome = apply_actions(&ctx, &actions, &mut state).unwrap();
+
+        assert_eq!(
+            *runner.calls.borrow(),
+            ["brew uninstall yq", "brew autoremove"]
+        );
+        assert_eq!(outcome.succeeded, 1);
+        assert!(outcome.failures.is_empty());
+        assert!(state.owned.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tune_saves_successes_and_errors_on_failure() {
         let dir = env::temp_dir().join(format!("oboe-tune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -668,7 +688,7 @@ mod tests {
 
         let err = tune(&ctx, true).unwrap_err();
 
-        assert_eq!(err.to_string(), "1 of 2 steps failed");
+        assert_eq!(err.to_string(), "1 of 2 actions failed");
         assert!(
             runner
                 .calls
