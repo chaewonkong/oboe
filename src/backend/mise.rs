@@ -3,10 +3,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
+use owo_colors::OwoColorize;
 
 use super::{Backend, BackendKind, Installed, Pkg};
 use crate::lock::LockedTool;
-use crate::runner::{Cmd, Runner};
+use crate::runner::{self, Cmd, Runner};
 
 pub struct Mise {
     bin: PathBuf,
@@ -122,12 +123,18 @@ impl Backend for Mise {
 
     fn upgrade(&self, r: &dyn Runner, pkg: &Pkg, from: &str) -> Result<()> {
         self.install(r, pkg)?;
-        r.run(
-            &self
-                .cmd()
-                .arg("uninstall")
-                .arg(format!("{}@{from}", pkg.name)),
-        )
+        let old = format!("{}@{from}", pkg.name);
+        match r.run(&self.cmd().arg("uninstall").arg(&old)) {
+            Err(e) if !runner::interrupted() => {
+                eprintln!(
+                    "{} upgraded {}, but removing {old} failed: {e:#}",
+                    "warning:".yellow(),
+                    pkg.name
+                );
+                Ok(())
+            }
+            res => res,
+        }
     }
 
     fn remove(&self, r: &dyn Runner, pkg: &Pkg) -> Result<()> {
@@ -181,5 +188,30 @@ mod tests {
         assert_eq!(l.backend, "aqua:golangci/golangci-lint");
         assert_eq!(l.version, "2.16.0");
         assert_eq!(m.backend_of(&r, "ubi:a/b").unwrap(), "ubi:a/b");
+    }
+
+    #[test]
+    fn upgrade_tolerates_failed_old_uninstall() {
+        let r = FakeRunner::default().failing("mise uninstall go@1.22.0");
+        let pkg = Pkg::new(BackendKind::Mise, "go").with_version("1.23.5");
+        Mise::new("/x/mise".into())
+            .upgrade(&r, &pkg, "1.22.0")
+            .unwrap();
+        assert_eq!(
+            *r.calls.borrow(),
+            ["mise use -g --pin go@1.23.5", "mise uninstall go@1.22.0"]
+        );
+    }
+
+    #[test]
+    fn upgrade_fails_when_install_fails() {
+        let r = FakeRunner::default().failing("mise use -g --pin go@1.23.5");
+        let pkg = Pkg::new(BackendKind::Mise, "go").with_version("1.23.5");
+        assert!(
+            Mise::new("/x/mise".into())
+                .upgrade(&r, &pkg, "1.22.0")
+                .is_err()
+        );
+        assert_eq!(*r.calls.borrow(), ["mise use -g --pin go@1.23.5"]);
     }
 }
